@@ -1,0 +1,89 @@
+name: BDS release watch
+
+# Notifies (Telegram) once per new stable Bedrock Dedicated Server release and tracks
+# it as a GitHub issue. See .github/scripts/bds_release_watch.py for the logic.
+#
+# Required repository secrets:
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  - where to send the message
+#   PROD_BASE_URL                         - hosted server's signaling base URL, e.g. https://host:19132
+#                                           (optional: without it only the release check runs)
+
+on:
+  schedule:
+    # Twice daily, off the top of the hour (GitHub delays or drops runs at :00).
+    # A second run is a backstop; issue state keeps it from sending duplicates.
+    - cron: "17 11 * * *"
+    - cron: "17 23 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: read everything, send no messages, write no issues"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bds-release-watch
+  cancel-in-progress: false
+
+jobs:
+  # Separate from `watch` so a failing test can never suppress a release notice.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - name: Unit tests
+        run: python3 -m unittest discover -s .github/scripts -v
+
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Watch
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PROD_BASE_URL: ${{ secrets.PROD_BASE_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
+        run: |
+          if [ -n "$DRY_RUN" ]; then
+            python3 .github/scripts/bds_release_watch.py --dry-run
+          else
+            python3 .github/scripts/bds_release_watch.py
+          fi
+
+  # GitHub disables scheduled workflows in a public repo after 60 days with no repository
+  # activity (documented: "Events that trigger workflows" -> schedule). If the newest commit
+  # on the default branch is older than 45 days, add an empty commit. UNVERIFIED: that a
+  # commit pushed with GITHUB_TOKEN counts as activity for this rule; the docs do not define it.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add an empty commit if the repo has been quiet for 45 days
+        run: |
+          age_days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "newest commit is ${age_days} days old"
+          if [ "$age_days" -gt 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keepalive (keeps scheduled workflows enabled)"
+            git push
+          fi
