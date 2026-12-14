@@ -45,6 +45,9 @@ USER_AGENT = "Mozilla/5.0 (bds-release-watch; +https://github.com/morrissimo/emt
 RELEASE_TITLE = "BDS {version} released"
 RELEASE_RE = re.compile(r"^BDS (\d+(?:\.\d+){2,3}) released$")
 DOWN_TITLE = "Hosted server: signaling endpoint unreachable"
+# Only issues created by the workflow count as state. The repo is public, so anyone can open
+# an issue with a matching title; trusting titles alone would let a stranger suppress a notice.
+BOT_LOGIN = "github-actions[bot]"
 VERSION_RE = re.compile(r"^\d+(?:\.\d+){2,3}$")
 ZIP_RE = re.compile(r"bedrock-server-(\d+(?:\.\d+){2,3})\.zip")
 
@@ -76,8 +79,10 @@ def caught_up(prod: Version, release: Version) -> bool:
     return prod[:3] >= release[:3]
 
 
-def describe_prod(latest: Version, prod: Version | None) -> str:
+def describe_prod(latest: Version, prod: Version | None, monitored: bool = True) -> str:
     """One-line description of the hosted server's state relative to the newest stable."""
+    if not monitored:
+        return "Hosted server version: not monitored (PROD_BASE_URL is not set)."
     if prod is None:
         return "Hosted server version: unknown (signaling endpoint unreachable)."
     if caught_up(prod, latest):
@@ -116,7 +121,7 @@ def http(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            if exc.code < 500:
+            if exc.code < 500 and exc.code != 429:
                 raise
             last = exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -249,29 +254,37 @@ class Issues:
         """Open an issue and return it (a stub in dry-run mode)."""
         if self.dry_run:
             print(f"[dry-run] would create issue: {title}")
-            return {"number": 0, "title": title, "state": "open"}
+            return {"number": 0, "title": title, "state": "open", "user": {"login": BOT_LOGIN}}
         issue = self._call("POST", "/issues", {"title": title, "body": body})
         print(f"created issue #{issue['number']}: {title}")
         return issue
 
     def close(self, number: int, comment: str) -> None:
-        """Comment on an issue and close it."""
+        """Close an issue, then comment on it. Closing first means a failure cannot repeat work."""
         if self.dry_run:
-            print(f"[dry-run] would comment on and close issue #{number}: {comment}")
+            print(f"[dry-run] would close issue #{number} with comment: {comment}")
             return
-        self._call("POST", f"/issues/{number}/comments", {"body": comment})
         self._call("PATCH", f"/issues/{number}", {"state": "closed", "state_reason": "completed"})
         print(f"closed issue #{number}")
+        try:
+            self._call("POST", f"/issues/{number}/comments", {"body": comment})
+        except Exception as exc:  # noqa: BLE001 - the issue is already closed; the comment is cosmetic
+            print(f"comment on #{number} failed: {type(exc).__name__}")
 
 
 # --------------------------------------------------------------------------- main logic
+
+
+def own(item: dict[str, Any]) -> bool:
+    """True if the issue was created by this workflow (ignores look-alike titles from others)."""
+    return (item.get("user") or {}).get("login") == BOT_LOGIN
 
 
 def release_body(latest: Version) -> str:
     """Issue body for a release. Kept generic: no hostnames or server details."""
     version = fmt_version(latest)
     return (
-        f"Newest stable Linux Bedrock Dedicated Server per Mojang's download API: **{version}**.\n\n"
+        f"Newest stable Linux Bedrock Dedicated Server: **{version}**.\n\n"
         f"- Download: https://www.minecraft.net/bedrockdedicatedserver/bin-linux/"
         f"bedrock-server-{version}.zip\n"
         f"- Changelogs: {CHANGELOGS}\n\n"
@@ -281,16 +294,25 @@ def release_body(latest: Version) -> str:
 
 
 def check_release(
-    latest: Version, prod: Version | None, issues: Issues, notifier: Notifier, existing: list[dict]
+    latest: Version,
+    prod: Version | None,
+    monitored: bool,
+    issues: Issues,
+    notifier: Notifier,
+    existing: list[dict],
 ) -> list[dict]:
-    """Notify and open a release issue if none exists for `latest`. Return the issue list."""
+    """Notify and open a release issue if the workflow has none for `latest`.
+
+    Returns the updated issue list. Raises if the notification fails, so the release
+    is retried on the next run.
+    """
     title = RELEASE_TITLE.format(version=fmt_version(latest))
-    if any(item["title"] == title for item in existing):
+    if any(own(item) and item["title"] == title for item in existing):
         print(f"release {fmt_version(latest)}: already recorded")
         return existing
     text = (
         f"[Bedrock Dedicated Server] new stable release: {fmt_version(latest)}\n\n"
-        f"{describe_prod(latest, prod)}\n\n"
+        f"{describe_prod(latest, prod, monitored)}\n\n"
         f"Changelogs: {CHANGELOGS}"
     )
     if not notifier.send(text):
@@ -300,20 +322,35 @@ def check_release(
 
 
 def reconcile_releases(prod: Version | None, issues: Issues, existing: list[dict]) -> None:
-    """Close open release issues once the hosted server has caught up to them."""
+    """Close open release issues once the hosted server has caught up to them.
+
+    One failed close does not stop the others; failures raise at the end.
+    """
     if prod is None:
         return
+    failures = 0
     for item in existing:
         match = RELEASE_RE.match(item["title"])
-        if match and item["state"] == "open" and caught_up(prod, parse_version(match.group(1))):
+        if not (own(item) and match and item["state"] == "open"):
+            continue
+        if not caught_up(prod, parse_version(match.group(1))):
+            continue
+        try:
             issues.close(item["number"], f"Hosted server now reports {fmt_version(prod)}.")
+        except Exception as exc:  # noqa: BLE001
+            print(f"close of #{item['number']} failed: {type(exc).__name__}")
+            failures += 1
+    if failures:
+        raise RuntimeError(f"{failures} issue close(s) failed; they will be retried")
 
 
 def check_prod_reachable(
     prod: Version | None, issues: Issues, notifier: Notifier, existing: list[dict]
 ) -> None:
     """Keep a single 'unreachable' issue in step with the signaling endpoint's state."""
-    open_down = [i for i in existing if i["title"] == DOWN_TITLE and i["state"] == "open"]
+    open_down = [
+        i for i in existing if own(i) and i["title"] == DOWN_TITLE and i["state"] == "open"
+    ]
     if prod is None and not open_down:
         if not notifier.send("[Bedrock] the hosted server's signaling endpoint is unreachable."):
             raise RuntimeError("notification failed; will retry on the next run")
@@ -323,9 +360,24 @@ def check_prod_reachable(
             "after 3 tries. Closes itself when the endpoint answers again.",
         )
     elif prod is not None and open_down:
-        notifier.send(f"[Bedrock] the hosted server's signaling endpoint is back (reports {fmt_version(prod)}).")
+        # Close first and notify second: if a close fails, the issue stays open and the
+        # whole recovery (including the message) is retried next run, with no repeat spam.
         for item in open_down:
             issues.close(item["number"], "Endpoint is answering again.")
+        notifier.send(
+            f"[Bedrock] the hosted server's signaling endpoint is back (reports {fmt_version(prod)})."
+        )
+
+
+def attempt(label: str, action: Any) -> bool:
+    """Run `action`; on failure print a safe description and return False."""
+    try:
+        action()
+        return True
+    except Exception as exc:  # noqa: BLE001 - keep going so one failure cannot hide the others
+        detail = f": {exc}" if isinstance(exc, RuntimeError) else ""  # RuntimeError text is ours
+        print(f"{label} failed: {type(exc).__name__}{detail}")
+        return False
 
 
 def run(dry_run: bool) -> int:
@@ -337,42 +389,43 @@ def run(dry_run: bool) -> int:
     if not found:
         notifier.send("[BDS watcher] BROKEN: could not read the newest stable BDS version from either source.")
         return 1
-    latest = max(found.values())
+    # Check every distinct version the sources report, oldest first. Taking only the max would
+    # let one source's wrong high value hide a real release from the other.
+    versions = sorted(set(found.values()))
 
-    issues = Issues(os.environ.get("GITHUB_REPOSITORY", "morrissimo/emthree-mc-bedrock"),
-                    os.environ.get("GITHUB_TOKEN"), dry_run)
+    issues = Issues(
+        os.environ.get("GITHUB_REPOSITORY", "morrissimo/emthree-mc-bedrock"),
+        os.environ.get("GITHUB_TOKEN"),
+        dry_run,
+    )
     base_url = os.environ.get("PROD_BASE_URL", "")
-    prod = prod_version(base_url) if base_url else None
-    if not base_url:
+    monitored = bool(base_url)
+    prod = prod_version(base_url) if monitored else None
+    if not monitored:
         print("PROD_BASE_URL not set: skipping the hosted-server checks")
 
-    errors = 0
     try:
         existing = issues.list_all()
     except Exception as exc:  # noqa: BLE001
         print(f"could not list issues: {type(exc).__name__}")
+        # Without state we cannot dedupe, so say so rather than stay silent.
+        notifier.send(
+            "[BDS watcher] BROKEN: could not read GitHub issues. Newest stable seen: "
+            + ", ".join(fmt_version(v) for v in versions)
+        )
         return 1
-    steps = [
-        lambda: check_release(latest, prod, issues, notifier, existing),
-    ]
-    if base_url:
-        steps += [
-            lambda: check_prod_reachable(prod, issues, notifier, existing),
-        ]
-    for step in steps:
-        try:
-            result = step()
-            if isinstance(result, list):
-                existing = result
-        except Exception as exc:  # noqa: BLE001
-            print(f"step failed: {type(exc).__name__}: {exc}")
-            errors += 1
-    try:
-        reconcile_releases(prod, issues, existing)
-    except Exception as exc:  # noqa: BLE001
-        print(f"reconcile failed: {type(exc).__name__}")
-        errors += 1
-    return 1 if errors else 0
+
+    ok = True
+    for version in versions:
+        def release_step(version: Version = version) -> None:
+            nonlocal existing
+            existing = check_release(version, prod, monitored, issues, notifier, existing)
+
+        ok &= attempt(f"release {fmt_version(version)}", release_step)
+    if monitored:
+        ok &= attempt("prod reachability", lambda: check_prod_reachable(prod, issues, notifier, existing))
+    ok &= attempt("reconcile", lambda: reconcile_releases(prod, issues, existing))
+    return 0 if ok else 1
 
 
 def main() -> None:

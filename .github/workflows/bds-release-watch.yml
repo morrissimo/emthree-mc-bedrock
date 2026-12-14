@@ -23,23 +23,33 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: bds-release-watch
   cancel-in-progress: false
 
 jobs:
-  watch:
+  # Separate from `watch` so a failing test can never suppress a release notice.
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: .github/scripts
-
       - name: Unit tests
         run: python3 -m unittest discover -s .github/scripts -v
+
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
 
       - name: Watch
         env:
@@ -53,4 +63,27 @@ jobs:
             python3 .github/scripts/bds_release_watch.py --dry-run
           else
             python3 .github/scripts/bds_release_watch.py
+          fi
+
+  # GitHub disables scheduled workflows in a public repo after 60 days with no repository
+  # activity (documented: "Events that trigger workflows" -> schedule). If the newest commit
+  # on the default branch is older than 45 days, add an empty commit. UNVERIFIED: that a
+  # commit pushed with GITHUB_TOKEN counts as activity for this rule; the docs do not define it.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add an empty commit if the repo has been quiet for 45 days
+        run: |
+          age_days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "newest commit is ${age_days} days old"
+          if [ "$age_days" -gt 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keepalive (keeps scheduled workflows enabled)"
+            git push
           fi
