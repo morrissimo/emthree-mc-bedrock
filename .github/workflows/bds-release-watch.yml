@@ -1,0 +1,56 @@
+name: BDS release watch
+
+# Notifies (Telegram) once per new stable Bedrock Dedicated Server release and tracks
+# it as a GitHub issue. See .github/scripts/bds_release_watch.py for the logic.
+#
+# Required repository secrets:
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  - where to send the message
+#   PROD_BASE_URL                         - hosted server's signaling base URL, e.g. https://host:19132
+#                                           (optional: without it only the release check runs)
+
+on:
+  schedule:
+    # Twice daily, off the top of the hour (GitHub delays or drops runs at :00).
+    # A second run is a backstop; issue state keeps it from sending duplicates.
+    - cron: "17 11 * * *"
+    - cron: "17 23 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: read everything, send no messages, write no issues"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: bds-release-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s .github/scripts -v
+
+      - name: Watch
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PROD_BASE_URL: ${{ secrets.PROD_BASE_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
+        run: |
+          if [ -n "$DRY_RUN" ]; then
+            python3 .github/scripts/bds_release_watch.py --dry-run
+          else
+            python3 .github/scripts/bds_release_watch.py
+          fi
